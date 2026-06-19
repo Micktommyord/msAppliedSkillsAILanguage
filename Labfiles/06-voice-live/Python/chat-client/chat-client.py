@@ -3,10 +3,21 @@ import asyncio
 import base64
 import queue
 from dotenv import load_dotenv
-import pyaudio
+import sounddevice as sd
 
 # import namespaces
-
+from azure.identity import AzureCliCredential
+from azure.ai.voicelive.aio import connect
+from azure.ai.voicelive.models import (
+    InputAudioFormat,
+    Modality,
+    OutputAudioFormat,
+    RequestSession,
+    ServerEventType,
+    AudioNoiseReduction,
+    AudioEchoCancellation,
+    AzureSemanticVadMultilingual
+)
 
 
 def main():
@@ -76,19 +87,28 @@ class VoiceAssistant:
         # Add your code in this try block!
         try:
             # STEP 1: Connect Azure VoiceLive to the agent
-
+            async with connect(
+                endpoint=self.endpoint,
+                credential=self.credential,
+                api_version="2026-01-01-preview",
+                agent_config=self.agent_config
+            ) as connection:
+                self.connection = connection
                 
                 # STEP 2: Initialize audio processor
-                
+                self.audio_processor = AudioProcessor(connection)
                 
                 # STEP 3: Configure the session
-                
+                await self.setup_session()
                 
                 # STEP 4: Start audio systems
-                
+                self.audio_processor.start_playback()
+
+                print("\n✅ Ready! Start speaking...")
+                print("Press CTRL+C to exit\n")
                 
                 # STEP 5: Process events
-                
+                await self.process_events()
 
         
         finally:
@@ -164,7 +184,7 @@ class VoiceAssistant:
             print(f"❌ Error: {event.error.message}")
 
 
-# AudioProcessor class - handles microphone input and speaker output using PyAudio
+# AudioProcessor class - handles microphone input and speaker output using sounddevice
 class AudioProcessor:
     """
     Handles audio input (microphone) and output (speakers).
@@ -176,10 +196,8 @@ class AudioProcessor:
     
     def __init__(self, connection):
         self.connection = connection
-        self.audio = pyaudio.PyAudio()
         
         # Audio settings: 24kHz, 16-bit PCM, mono
-        self.format = pyaudio.paInt16
         self.channels = 1
         self.rate = 24000
         self.chunk_size = 1200  # 50ms chunks
@@ -188,72 +206,69 @@ class AudioProcessor:
         self.input_stream = None
         self.output_stream = None
         self.playback_queue = queue.Queue()
+        self.loop = None
     
     def start_capture(self):
         """Start capturing audio from the microphone."""
         
-        def capture_callback(in_data, frame_count, time_info, status):
+        def capture_callback(indata, frames, time_info, status):
             # Convert audio to base64 and send to VoiceLive
-            audio_base64 = base64.b64encode(in_data).decode("utf-8")
+            audio_base64 = base64.b64encode(indata).decode("utf-8")
             asyncio.run_coroutine_threadsafe(
                 self.connection.input_audio_buffer.append(audio=audio_base64),
                 self.loop
             )
-            return (None, pyaudio.paContinue)
         
         # Store event loop for use in callback thread
         self.loop = asyncio.get_event_loop()
         
-        self.input_stream = self.audio.open(
-            format=self.format,
+        self.input_stream = sd.RawInputStream(
+            samplerate=self.rate,
+            blocksize=self.chunk_size,
             channels=self.channels,
-            rate=self.rate,
-            input=True,
-            frames_per_buffer=self.chunk_size,
-            stream_callback=capture_callback
+            dtype='int16',
+            callback=capture_callback
         )
+        self.input_stream.start()
         print("🎤 Microphone started")
     
     def start_playback(self):
         """Start audio playback system."""
         
-        remaining = bytes()
+        remaining = bytearray()
         
-        def playback_callback(in_data, frame_count, time_info, status):
+        def playback_callback(outdata, frames, time_info, status):
             nonlocal remaining
             
-            # Calculate bytes needed
-            bytes_needed = frame_count * pyaudio.get_sample_size(pyaudio.paInt16)
-            output = remaining[:bytes_needed]
-            remaining = remaining[bytes_needed:]
+            bytes_needed = frames * 2
+            output = bytearray()
+            output.extend(remaining[:bytes_needed])
+            remaining = remaining[len(output):]
             
-            # Get more audio from queue if needed
             while len(output) < bytes_needed:
                 try:
                     audio_data = self.playback_queue.get_nowait()
                     if audio_data is None:  # End signal
                         break
-                    output += audio_data
+                    output.extend(audio_data)
                 except queue.Empty:
-                    # Pad with silence if no audio available
-                    output += bytes(bytes_needed - len(output))
+                    output.extend(bytes(bytes_needed - len(output)))
                     break
             
-            # Keep any extra for next callback
             if len(output) > bytes_needed:
                 remaining = output[bytes_needed:]
                 output = output[:bytes_needed]
             
-            return (output, pyaudio.paContinue)
+            outdata[:] = output
         
-        self.output_stream = self.audio.open(
-            format=self.format,
+        self.output_stream = sd.RawOutputStream(
+            samplerate=self.rate,
+            blocksize=self.chunk_size,
             channels=self.channels,
-            rate=self.rate,
-            output=True,
-            frames_per_buffer=self.chunk_size,
-            stream_callback=playback_callback
+            dtype='int16',
+            callback=playback_callback
         )
+        self.output_stream.start()
         print("🔊 Speakers ready")
     
     def queue_audio(self, audio_data):
@@ -271,15 +286,14 @@ class AudioProcessor:
     def shutdown(self):
         """Clean up audio resources."""
         if self.input_stream:
-            self.input_stream.stop_stream()
+            self.input_stream.stop()
             self.input_stream.close()
         
         if self.output_stream:
             self.playback_queue.put(None)  # Signal end
-            self.output_stream.stop_stream()
+            self.output_stream.stop()
             self.output_stream.close()
         
-        self.audio.terminate()
         print("🔇 Audio stopped")
 
 

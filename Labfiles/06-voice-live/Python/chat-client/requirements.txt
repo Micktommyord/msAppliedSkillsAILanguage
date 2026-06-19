@@ -1,3 +1,4 @@
 dotenv
 aiohttp
-pyaudio
+sounddevice
+azure-cli-core

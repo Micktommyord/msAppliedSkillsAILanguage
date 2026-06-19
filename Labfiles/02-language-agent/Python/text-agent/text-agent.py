@@ -1,9 +1,9 @@
 from dotenv import load_dotenv
 import os
 
-# Import namespaces
-
-
+# import namespaces
+from azure.identity import DefaultAzureCredential
+from azure.ai.projects import AIProjectClient
 
 def main():
     try:
@@ -16,17 +16,23 @@ def main():
         agent_name = os.getenv('AGENT_NAME')
         
         # Get project client
-        
-        
-        
+        project_client = AIProjectClient(
+            endpoint=foundry_endpoint,
+            credential=DefaultAzureCredential(),
+        )   
+
         # Get an OpenAI client
-        
+        openai_client = project_client.get_openai_client(api_version="2025-03-01-preview")
 
-        
         # Use the agent to get a response
+        prompt = input("User prompt: ")
+        response = openai_client.responses.create(
+            input=[{"role": "user", "content": prompt}],
+            extra_body={"agent_reference": {"name": agent_name, "type": "agent_reference"}},
+        )
 
+        print(f"{agent_name}: {response.choices[0].message.content}")
 
-        
     except Exception as ex:
         print(ex)
 
